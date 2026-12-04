@@ -22,12 +22,24 @@ from .logs import LOG_PATH, setup_logging
 
 def cmd_run(args):
     from .app import run  # imported lazily so config commands don't need cv2
-    run(camera_index=args.camera, debug=args.debug)
+    enable_camera = not getattr(args, "no_camera", False)
+    run(camera_index=args.camera, debug=args.debug, enable_camera=enable_camera)
+
+
+def cmd_send(args):
+    from .app import send_once
+    send_once(camera_index=args.camera, timeout=args.timeout,
+              want_preview=not args.no_preview, debug=args.debug)
+
+
+def cmd_receive(args):
+    from .app import run
+    run(enable_camera=False)
 
 
 def cmd_tray(args):
     from .tray import run_tray
-    run_tray(camera_index=args.camera)
+    run_tray(camera_index=args.camera, camera_on=getattr(args, "with_camera", False))
 
 
 def cmd_gui(args):
@@ -37,15 +49,17 @@ def cmd_gui(args):
 
 def cmd_daemon(args):
     from .app import run_daemon
-    run_daemon(camera_index=args.camera)
+    run_daemon(camera_index=args.camera, with_camera=getattr(args, "with_camera", False))
 
 
 def cmd_service(args):
     from . import autostart
     if args.action == "install":
         where = autostart.service_install()
-        print(f"Service installed and started -> {where}")
-        print("It will start automatically on login. Check: airthrow service status")
+        print(f"Receiver service installed and started -> {where}")
+        print("Runs headlessly in the background (receiver-only, webcam is OFF).")
+        print("To send files via gestures, use 'airthrow run' or 'airthrow gui'.")
+        print("Check: airthrow service status")
     elif args.action == "uninstall":
         ok = autostart.service_uninstall()
         print("Service removed." if ok else "Service was not installed.")
@@ -147,20 +161,33 @@ def cmd_selftest(args):
     print(f"OK: hand model loaded and processed a frame (direction={direction}).")
 
 
+def cmd_set_hotkey(args):
+    from .hotkey import format_hotkey_display, normalize_hotkey
+
+    normalized = normalize_hotkey(args.hotkey)
+    cfg = Config.load()
+    cfg.hotkey = normalized
+    cfg.save()
+    print(f"Global shortcut set to: {format_hotkey_display(normalized)} ({normalized})")
+
+
 def cmd_info(args):
+    from .hotkey import format_hotkey_display
+
     cfg = Config.load()
     print(f"AirThrow {__version__}")
-    print(f"  device name : {cfg.device_name}")
-    print(f"  LAN address : {local_ip()}:{cfg.listen_port}")
+    print(f"  device name    : {cfg.device_name}")
+    print(f"  LAN address    : {local_ip()}:{cfg.listen_port}")
     print(f"  peers to add on OTHER machines: --ip {local_ip()} --port {cfg.listen_port}")
     from . import autostart
-    print(f"  gesture     : {cfg.gesture_mode} (swipe = flick; palm = hold open "
+    print(f"  gesture        : {cfg.gesture_mode} (swipe = flick; palm = hold open "
           f"hand to a side; two = two-finger swipe; grab = fist; canvas = map)")
-    print(f"  autostart   : {'on' if autostart.status() else 'off'}")
-    print(f"  sensitivity : {cfg.swipe_min_distance:.2f} (swipe travel needed; lower = easier)")
-    print(f"  auto-open   : {'on' if cfg.auto_open else 'off'} (open received images automatically)")
-    print(f"  resend-block: {cfg.resend_block_seconds:.0f}s (ignore same file->same peer repeats; 0 = off)")
-    print(f"  log file    : {LOG_PATH}")
+    print(f"  autostart      : {'on' if autostart.status() else 'off'}")
+    print(f"  global shortcut: {format_hotkey_display(cfg.hotkey)} ({cfg.hotkey})")
+    print(f"  sensitivity    : {cfg.swipe_min_distance:.2f} (swipe travel needed; lower = easier)")
+    print(f"  auto-open      : {'on' if cfg.auto_open else 'off'} (open received images automatically)")
+    print(f"  resend-block   : {cfg.resend_block_seconds:.0f}s (ignore same file->same peer repeats; 0 = off)")
+    print(f"  log file       : {LOG_PATH}")
 
 
 def cmd_logs(args):
@@ -316,12 +343,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("run", help="start camera + gestures + receiver")
     r.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
+    r.add_argument("--no-camera", action="store_true",
+                   help="receiver-only mode (do not access webcam)")
     r.add_argument("--debug", action="store_true",
                    help="verbose logs + on-screen diagnostic overlay")
     r.set_defaults(func=cmd_run)
 
-    tr = sub.add_parser("tray", help="run in the background with a tray icon")
+    sub.add_parser("receive",
+                   help="run receiver only in foreground (accept throws, webcam off)"
+                   ).set_defaults(func=cmd_receive)
+
+    sn = sub.add_parser("send",
+                        help="fling foreground image via gesture (one-shot, opens camera then exits)")
+    sn.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
+    sn.add_argument("--timeout", type=float, default=15.0, help="seconds to wait for gesture")
+    sn.add_argument("--no-preview", action="store_true", help="hide camera preview window")
+    sn.add_argument("--debug", action="store_true", help="verbose logs + overlay")
+    sn.set_defaults(func=cmd_send)
+
+    tr = sub.add_parser("tray", help="run in the background with a tray icon (webcam off)")
     tr.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
+    tr.add_argument("--with-camera", action="store_true",
+                    help="start with camera gesture detection enabled (default: receiver-only)")
     tr.set_defaults(func=cmd_tray)
 
     g = sub.add_parser("gui", help="open the desktop control-panel window")
@@ -329,8 +372,10 @@ def build_parser() -> argparse.ArgumentParser:
     g.set_defaults(func=cmd_gui)
 
     dm = sub.add_parser("daemon",
-                        help="run headless in the background (no window/tray)")
-    dm.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
+                        help="run headless receiver in background (no camera)")
+    dm.add_argument("--with-camera", action="store_true",
+                    help="also enable camera gesture detection (default: receiver-only, no camera)")
+    dm.add_argument("--camera", type=int, default=0, help="camera index (if --with-camera is used)")
     dm.set_defaults(func=cmd_daemon)
 
     sv = sub.add_parser("service",
@@ -373,6 +418,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="open received images automatically (on/off)")
     ao.add_argument("state", choices=("on", "off"))
     ao.set_defaults(func=cmd_set_auto_open)
+
+    sh = sub.add_parser("set-hotkey",
+                        help="set global shortcut key (e.g. 'ctrl+alt+a' or '<ctrl>+<alt>+s')")
+    sh.add_argument("hotkey", help="hotkey string, e.g. 'ctrl+alt+a'")
+    sh.set_defaults(func=cmd_set_hotkey)
 
     an = sub.add_parser("set-animation",
                         help="gradient send border on each throw (on/off)")

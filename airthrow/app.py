@@ -20,13 +20,9 @@ import threading
 import time
 from pathlib import Path
 
-import cv2
-
 from . import send_overlay, transfer
 from .config import Config, local_ip
 from .foreground_image import current_image, foreground_rect, foreground_window
-from .gestures import (BaseHandDetector, CanvasDetector, GrabDetector,
-                       PalmReachDetector, SwipeDetector, TwoFingerDetector)
 from .logs import LOG_PATH, get_logger
 
 log = get_logger()
@@ -58,6 +54,11 @@ def open_camera(index: int):
 
     Returns (cap, backend_name) or (None, reason).
     """
+    try:
+        import cv2
+    except ImportError:
+        return None, "OpenCV (cv2) is not installed"
+
     if sys.platform.startswith("win"):
         backends = [("DSHOW", cv2.CAP_DSHOW), ("MSMF", cv2.CAP_MSMF),
                     ("ANY", cv2.CAP_ANY)]
@@ -131,6 +132,11 @@ class AirThrow:
         self._frame_sink = None
         self.camera_ok = False               # True once frames are flowing
         self.receive_only = False            # True when no usable camera
+
+        # On-demand gesture send session (triggered by global shortcut or 'send')
+        self.send_session_active = False
+        self.send_session_stop = threading.Event()
+        self.send_session_thread: threading.Thread | None = None
 
     # ---- status helpers ---------------------------------------------
     def set_status(self, text: str, color=(255, 255, 255), seconds: float = 4.0):
@@ -369,7 +375,9 @@ class AirThrow:
             self.set_status(f"Failed -> {peer.name}: {exc}", (0, 0, 255), 8)
 
     # ---- detector ----------------------------------------------------
-    def _build_detector(self) -> BaseHandDetector:
+    def _build_detector(self):
+        from .gestures import (CanvasDetector, GrabDetector,
+                               PalmReachDetector, SwipeDetector, TwoFingerDetector)
         dist = self.config.swipe_min_distance
         mode = self.config.gesture_mode
         if mode == "grab":
@@ -385,27 +393,211 @@ class AirThrow:
         return SwipeDetector(on_swipe=self.on_throw, min_distance=dist)
 
     # ---- entry points ------------------------------------------------
-    def run(self):
-        """Foreground CLI: preview window on, q/ESC quits."""
+    def run(self, enable_camera: bool = True):
+        """Foreground CLI: preview window on (if camera enabled), q/ESC quits."""
         self._stop = threading.Event()
         self._preview_fn = lambda: True
         self._quit_on_key = True
         self._serve()
-        self._camera_phase()
+        if enable_camera:
+            self._camera_phase()
+        else:
+            self._receive_until_stop()
 
     def start_background(self, stop_event: threading.Event,
-                         preview_fn, on_preview_key, frame_sink=None):
+                         preview_fn, on_preview_key, frame_sink=None,
+                         enable_camera: bool = False):
         """Tray/daemon/GUI: shared stop Event, preview toggled on demand.
 
         If `frame_sink` is given, annotated frames are handed to it (the GUI
-        draws them in-window) instead of opening an OpenCV window."""
+        draws them in-window) instead of opening an OpenCV window.
+        By default `enable_camera` is False so background tasks only act as
+        a receiver without touching the webcam."""
         self._stop = stop_event
         self._preview_fn = preview_fn
         self._quit_on_key = False
         self._on_preview_key = on_preview_key
         self._frame_sink = frame_sink
         self._serve()
-        self._camera_phase()
+        if enable_camera:
+            self._camera_phase()
+        else:
+            self._receive_until_stop()
+
+    # ---- on-demand send session (global shortcut / 'airthrow send') --
+    def trigger_send_session(self, timeout: float = 15.0, want_preview: bool = False):
+        """Toggle an on-demand gesture send session (for global hotkey).
+
+        If a session is already active, cancels it immediately.
+        Otherwise, locks the open foreground image, turns on the camera,
+        waits for a fling gesture, sends the file, and turns off the camera.
+        """
+        if self.send_session_active:
+            log.info("Send session: toggle pressed while active -> cancelling")
+            self.cancel_send_session()
+            return
+
+        self.send_session_active = True
+        self.send_session_stop.clear()
+        self.send_session_thread = threading.Thread(
+            target=self._run_send_session,
+            args=(timeout, want_preview),
+            name="airthrow-send-session",
+            daemon=True,
+        )
+        self.send_session_thread.start()
+
+    def cancel_send_session(self):
+        """Cancel an in-progress gesture send session and release the camera."""
+        self.send_session_stop.set()
+        send_overlay.banner_hide()
+        if self.send_session_thread and self.send_session_thread.is_alive():
+            self.send_session_thread.join(timeout=1.5)
+        self.send_session_active = False
+
+    def _run_send_session(self, timeout: float = 15.0, want_preview: bool = False):
+        try:
+            import cv2
+        except ImportError:
+            log.error("Send session failed: OpenCV (cv2) is not installed")
+            return
+
+        cap = None
+        fg = None
+        self.send_session_active = True
+        self.send_session_stop.clear()
+
+        try:
+            # 1. Lock the foreground image immediately
+            self._refresh_foreground_image()
+            img = self.last_image
+            rect = self.last_image_rect
+
+            if img:
+                title = f"⚡ AirThrow · Ready to throw: {img.name}"
+                subtitle = "Flick hand Left / Right to send  ·  Esc or shortcut to cancel"
+            else:
+                title = "⚡ AirThrow · Send mode active"
+                subtitle = "No image detected  ·  Open an image & flick to send  ·  Esc to cancel"
+
+            send_overlay.banner_show(title, subtitle)
+
+            # 2. Open camera on-demand
+            for attempt in range(3):
+                cap, backend = open_camera(self.camera_index)
+                if cap is not None:
+                    break
+                if self.send_session_stop.wait(0.4):
+                    return
+
+            if cap is None:
+                log.warning("Send session: could not open camera %d", self.camera_index)
+                send_overlay.banner_update("Camera unavailable", "Could not access webcam. Esc to close.")
+                time.sleep(2.0)
+                return
+
+            self.detector = self._build_detector()
+            log.info("Send session started: camera %d open, watching for gesture (timeout %.1fs)",
+                     self.camera_index, timeout)
+
+            # Background poller to catch image changes during the session
+            fg = threading.Thread(target=self._foreground_worker, daemon=True)
+            fg.start()
+
+            session_fired = threading.Event()
+
+            def _on_session_throw(direction: str):
+                log.info("Send session gesture detected: %s", direction)
+                target_img = self._held_image or self.last_image or img
+                target_rect = self._held_rect or self.last_image_rect or rect
+                self._held_image = None
+                self._held_rect = None
+                if self.config.use_picker():
+                    self._picker_swipe(direction, target_img, target_rect)
+                else:
+                    self._do_throw(direction, target_img, target_rect)
+                session_fired.set()
+                self.send_session_stop.set()
+
+            if hasattr(self.detector, "on_swipe"):
+                self.detector.on_swipe = _on_session_throw
+            if hasattr(self.detector, "on_throw"):
+                self.detector.on_throw = _on_session_throw
+
+            start_t = time.time()
+            window_open = False
+            last_shown_img = img
+
+            while not self.send_session_stop.is_set():
+                if time.time() - start_t > timeout:
+                    log.info("Send session timed out after %.1fs", timeout)
+                    break
+
+                ok, frame = cap.read()
+                if not ok:
+                    cv2.waitKey(10)
+                    continue
+
+                frame = cv2.flip(frame, 1)
+                frame, direction = self.detector.process(frame)
+                if self.config.gesture_mode == "canvas":
+                    self._canvas_tick()
+
+                if session_fired.is_set():
+                    break
+
+                # If the foreground image changed, update banner
+                if self.last_image != last_shown_img:
+                    last_shown_img = self.last_image
+                    if last_shown_img:
+                        send_overlay.banner_update(
+                            f"⚡ AirThrow · Ready to throw: {last_shown_img.name}", subtitle)
+
+                # Show preview if requested
+                if want_preview:
+                    if not window_open:
+                        cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+                        try:
+                            cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_TOPMOST, 1)
+                        except cv2.error:
+                            pass
+                        window_open = True
+                    self._draw_overlay(frame)
+                    cv2.imshow(WINDOW_NAME, frame)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (27, ord("q")):
+                        log.info("Send session cancelled by user key")
+                        break
+                else:
+                    time.sleep(0.01)
+
+        except Exception as exc:
+            log.error("Send session error: %s", exc)
+        finally:
+            self.send_session_active = False
+            self.send_session_stop.set()
+            send_overlay.banner_hide()
+            if self._canvas_shown:
+                send_overlay.radar_hide()
+                self._canvas_shown = False
+            if self.detector:
+                try:
+                    self.detector.close()
+                except Exception:
+                    pass
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+            try:
+                import cv2
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
+            if fg is not None:
+                fg.join(timeout=0.6)
+            log.info("Send session finished (camera released)")
 
     def _serve(self):
         transfer.on_received = self.on_received
@@ -451,7 +643,11 @@ class AirThrow:
             if self.detector:
                 self.detector.close()
             cap.release()
-            cv2.destroyAllWindows()
+            try:
+                import cv2
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
             fg.join(timeout=1)
             log.info("stopped")
 
@@ -531,11 +727,12 @@ class AirThrow:
                 window_open = False
 
     def _receive_until_stop(self):
-        """No usable camera: keep accepting throws. Sending needs a webcam."""
+        """Receiver-only mode: keep accepting throws. No webcam is accessed."""
         self.receive_only = True
-        log.warning(
-            "camera %d unavailable — RECEIVE-ONLY. Can accept throws but cannot "
-            "send (gestures need a webcam).", self.camera_index)
+        log.info(
+            "Receiver-only mode active on %s:%d as '%s'. Webcam is OFF.",
+            local_ip(), self.config.listen_port, self.config.device_name)
+        self.set_status(f"Receiving on {self.config.listen_port} (webcam off)", (0, 220, 0))
         while not self._stop.is_set():
             self._stop.wait(0.5)
 
@@ -650,6 +847,12 @@ class AirThrow:
 
 def probe_cameras(max_index: int = 4) -> None:
     """Report which camera indices actually deliver frames (diagnostic)."""
+    try:
+        import cv2
+    except ImportError:
+        print("OpenCV (cv2) is not installed.")
+        return
+
     print("Probing cameras (index 0..%d)..." % (max_index - 1))
     found = False
     for index in range(max_index):
@@ -683,12 +886,14 @@ def open_with_default_app(path: Path) -> None:
         log.warning("could not auto-open %s: %s", path, exc)
 
 
-def run(camera_index: int = 0, debug: bool = False):
-    AirThrow(Config.load(), camera_index=camera_index, debug=debug).run()
+def run(camera_index: int = 0, debug: bool = False, enable_camera: bool = True):
+    AirThrow(Config.load(), camera_index=camera_index, debug=debug).run(enable_camera=enable_camera)
 
 
-def run_daemon(camera_index: int = 0):
-    """Headless background run: receiver + gestures, no preview, no tray.
+def run_daemon(camera_index: int = 0, with_camera: bool = False):
+    """Headless background run: receiver by default (no camera access).
+    Listens for the global shortcut (default Ctrl+Alt+A) to trigger an on-demand
+    send session, then turns the camera back off.
     Stops cleanly on SIGINT/SIGTERM (so a service manager can stop it)."""
     import signal
 
@@ -697,6 +902,7 @@ def run_daemon(camera_index: int = 0):
 
     def _handle(*_):
         stop.set()
+        app.cancel_send_session()
 
     for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
         sig = getattr(signal, name, None)
@@ -706,6 +912,33 @@ def run_daemon(camera_index: int = 0):
             except (ValueError, OSError):
                 pass  # not on the main thread / unsupported
 
-    log.info("daemon starting (headless background)")
-    app.start_background(stop, lambda: False, lambda: None)
+    mode_str = "with camera gesture detection" if with_camera else "receiver-only (webcam off)"
+    log.info("daemon starting (%s)", mode_str)
+
+    # Start global hotkey listener so user can press shortcut to fling
+    hk = None
+    if app.config.hotkey_enabled:
+        try:
+            from .hotkey import HotkeyListener
+
+            hk = HotkeyListener(callback=app.trigger_send_session, hotkey_str=app.config.hotkey)
+            hk.start()
+        except Exception as exc:
+            log.warning("Could not initialize global shortcut listener: %s", exc)
+
+    try:
+        app.start_background(stop, lambda: False, lambda: None, enable_camera=with_camera)
+    finally:
+        if hk:
+            hk.stop()
+        app.cancel_send_session()
     log.info("daemon stopped")
+
+
+def send_once(camera_index: int = 0, timeout: float = 15.0, want_preview: bool = True, debug: bool = False):
+    """Run an on-demand gesture send session from CLI ('airthrow send'):
+    locks open image, turns on camera, flings on gesture, and exits."""
+    cfg = Config.load()
+    app = AirThrow(cfg, camera_index=camera_index, debug=debug)
+    app._serve()
+    app._run_send_session(timeout=timeout, want_preview=want_preview)
